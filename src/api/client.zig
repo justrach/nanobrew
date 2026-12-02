@@ -673,34 +673,12 @@ fn parseCaskJsonArch(alloc: std.mem.Allocator, json_data: []const u8, prefer_int
     var artifacts: std.ArrayList(Artifact) = .empty;
     defer artifacts.deinit(alloc);
     errdefer {
-        for (artifacts.items) |art| {
-            switch (art) {
-                .app => |a| alloc.free(a),
-                .binary => |b| {
-                    alloc.free(b.source);
-                    alloc.free(b.target);
-                },
-                .pkg => |p| alloc.free(p),
-                .font => |f| alloc.free(f),
-                .artifact => |a| {
-                    alloc.free(a.source);
-                    alloc.free(a.target);
-                },
-                .suite => |s| {
-                    alloc.free(s.source);
-                    alloc.free(s.target);
-                },
-                .installer_script => |script| {
-                    alloc.free(script.executable);
-                    for (script.args) |arg| alloc.free(arg);
-                    alloc.free(script.args);
-                },
-                .uninstall => |u| {
-                    alloc.free(u.quit);
-                    alloc.free(u.pkgutil);
-                },
-            }
-        }
+        for (artifacts.items) |art| art.deinit(alloc);
+    }
+    var unrecognized: std.ArrayList([]const u8) = .empty;
+    defer unrecognized.deinit(alloc);
+    errdefer {
+        for (unrecognized.items) |key| alloc.free(key);
     }
 
     if (root.get("artifacts")) |arts_val| {
@@ -807,13 +785,36 @@ fn parseCaskJsonArch(alloc: std.mem.Allocator, json_data: []const u8, prefer_int
                             } });
                         }
                     }
+                } else if (obj.get("command_wrapper")) |cw_val| {
+                    if (parseCommandWrapper(alloc, cw_val, root_version, version)) |wrapper| {
+                        try artifacts.append(alloc, .{ .command_wrapper = wrapper });
+                    } else |err| switch (err) {
+                        error.InvalidCommandWrapper => try unrecognized.append(alloc, try allocDupe(alloc, "command_wrapper")),
+                        else => return err,
+                    }
+                } else if (obj.get("zap") == null) {
+                    var it = obj.iterator();
+                    while (it.next()) |entry| {
+                        const key = entry.key_ptr.*;
+                        if (std.mem.eql(u8, key, "target")) continue;
+                        try unrecognized.append(alloc, try allocDupe(alloc, key));
+                        break;
+                    }
                 }
             }
         }
     }
 
     const owned_artifacts = try artifacts.toOwnedSlice(alloc);
-    errdefer alloc.free(owned_artifacts);
+    errdefer {
+        for (owned_artifacts) |art| art.deinit(alloc);
+        alloc.free(owned_artifacts);
+    }
+    const owned_unrecognized = try unrecognized.toOwnedSlice(alloc);
+    errdefer {
+        for (owned_unrecognized) |key| alloc.free(key);
+        alloc.free(owned_unrecognized);
+    }
 
     // Parse `url_specs` (Homebrew's `using:`/`data:` download spec). When a POST
     // method + form data is present we must replay it on download, otherwise the
@@ -919,6 +920,7 @@ fn parseCaskJsonArch(alloc: std.mem.Allocator, json_data: []const u8, prefer_int
         .desc = desc,
         .auto_updates = auto_updates,
         .artifacts = owned_artifacts,
+        .unrecognized_artifacts = owned_unrecognized,
         .min_macos = min_macos,
         .download_using = download_using,
         .post_data = owned_post_data,
@@ -1228,6 +1230,95 @@ fn findBottleTag(files: std.json.ObjectMap) ?std.json.Value {
         if (files.get(tag)) |v| return v;
     }
     return null;
+}
+
+const CommandWrapper = @import("cask.zig").CommandWrapper;
+
+fn parseCommandWrapper(alloc: std.mem.Allocator, cw_val: std.json.Value, root_version: []const u8, version: []const u8) !CommandWrapper {
+    if (cw_val != .array or cw_val.array.items.len == 0 or cw_val.array.items[0] != .string) return error.InvalidCommandWrapper;
+    const name = cw_val.array.items[0].string;
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
+        std.mem.indexOfAny(u8, name, "/\\\x00") != null)
+        return error.InvalidCommandWrapper;
+
+    var executable: []const u8 = "";
+    var content: []const u8 = "";
+    var args_list: std.ArrayList([]const u8) = .empty;
+    defer args_list.deinit(alloc);
+    var env_list: std.ArrayList(PostField) = .empty;
+    defer env_list.deinit(alloc);
+    errdefer {
+        if (executable.len > 0) alloc.free(executable);
+        if (content.len > 0) alloc.free(content);
+        for (args_list.items) |arg| alloc.free(arg);
+        for (env_list.items) |pair| {
+            alloc.free(pair.key);
+            alloc.free(pair.value);
+        }
+    }
+
+    if (cw_val.array.items.len > 1) {
+        if (cw_val.array.items[1] != .object) return error.InvalidCommandWrapper;
+        const opts = cw_val.array.items[1].object;
+        if (getStr(opts, "content")) |raw| {
+            content = try rewriteVersion(alloc, raw, root_version, version);
+        }
+        if (getStr(opts, "executable")) |raw| {
+            executable = try rewriteVersion(alloc, raw, root_version, version);
+        }
+        if (opts.get("args")) |args_val| {
+            switch (args_val) {
+                .string => try args_list.append(alloc, try rewriteVersion(alloc, args_val.string, root_version, version)),
+                .array => for (args_val.array.items) |item| {
+                    if (item != .string) return error.InvalidCommandWrapper;
+                    try args_list.append(alloc, try rewriteVersion(alloc, item.string, root_version, version));
+                },
+                else => return error.InvalidCommandWrapper,
+            }
+        }
+        if (opts.get("env")) |env_val| {
+            if (env_val != .object) return error.InvalidCommandWrapper;
+            var it = env_val.object.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != .string) return error.InvalidCommandWrapper;
+                try env_list.append(alloc, .{
+                    .key = try allocDupe(alloc, entry.key_ptr.*),
+                    .value = try rewriteVersion(alloc, entry.value_ptr.*.string, root_version, version),
+                });
+            }
+        }
+    }
+
+    const has_content = content.len > 0;
+    const has_executable = executable.len > 0;
+    if (has_content == has_executable) return error.InvalidCommandWrapper;
+    if (has_content and (args_list.items.len > 0 or env_list.items.len > 0)) return error.InvalidCommandWrapper;
+
+    const owned_args = try args_list.toOwnedSlice(alloc);
+    errdefer {
+        for (owned_args) |arg| alloc.free(arg);
+        alloc.free(owned_args);
+    }
+    const owned_env = try env_list.toOwnedSlice(alloc);
+    errdefer {
+        for (owned_env) |pair| {
+            alloc.free(pair.key);
+            alloc.free(pair.value);
+        }
+        alloc.free(owned_env);
+    }
+    const owned_executable = if (has_executable) executable else try allocDupe(alloc, "");
+    errdefer if (!has_executable) alloc.free(owned_executable);
+    const owned_content = if (has_content) content else try allocDupe(alloc, "");
+    errdefer if (!has_content) alloc.free(owned_content);
+
+    return .{
+        .name = try allocDupe(alloc, name),
+        .executable = owned_executable,
+        .args = owned_args,
+        .env = owned_env,
+        .content = owned_content,
+    };
 }
 
 fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
@@ -1754,4 +1845,75 @@ test "parseCaskJson - parses suite and artifact stanzas (KiCad shape)" {
     try testing.expect(saw_suite);
     try testing.expect(saw_artifact);
     try testing.expect(saw_binary);
+}
+
+test "parseCaskJson - command_wrapper executable with env (antigravity-cli #552)" {
+    const json =
+        \\{"token":"antigravity-cli","name":["Google Antigravity CLI"],"version":"1.5.18,1",
+        \\"url":"https://example.com/cli_mac_arm64.tar.gz","sha256":"abc","desc":"",
+        \\"artifacts":[
+        \\  {"command_wrapper":["agy",{"executable":"$HOMEBREW_PREFIX/Caskroom/antigravity-cli/1.5.18,1/antigravity","env":{"AGY_CLI_DISABLE_AUTO_UPDATE":"true"}}],"target":"$HOMEBREW_PREFIX/bin/agy"},
+        \\  {"zap":[{"trash":"~/.gemini/antigravity-cli"}]}
+        \\]}
+    ;
+    const c = try parseCaskJson(testing.allocator, json);
+    defer c.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), c.artifacts.len);
+    try testing.expectEqual(@as(usize, 0), c.unrecognized_artifacts.len);
+    const w = c.artifacts[0].command_wrapper;
+    try testing.expectEqualStrings("agy", w.name);
+    try testing.expectEqualStrings("$HOMEBREW_PREFIX/Caskroom/antigravity-cli/1.5.18,1/antigravity", w.executable);
+    try testing.expectEqual(@as(usize, 0), w.args.len);
+    try testing.expectEqual(@as(usize, 1), w.env.len);
+    try testing.expectEqualStrings("AGY_CLI_DISABLE_AUTO_UPDATE", w.env[0].key);
+    try testing.expectEqualStrings("true", w.env[0].value);
+    try testing.expectEqualStrings("", w.content);
+}
+
+test "parseCaskJson - command_wrapper content (gogs #552)" {
+    const json =
+        \\{"token":"gogs","version":"0.14.4","url":"https://example.com/gogs.zip","artifacts":[
+        \\  {"command_wrapper":["gogs",{"content":"#!/bin/sh\ncd '$HOMEBREW_PREFIX/Caskroom/gogs/0.14.4/gogs' && ./gogs \"$@\"\n"}],"target":"$HOMEBREW_PREFIX/bin/gogs"},
+        \\  {"zap":[]}
+        \\]}
+    ;
+    const c = try parseCaskJson(testing.allocator, json);
+    defer c.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), c.artifacts.len);
+    try testing.expectEqualStrings("gogs", c.artifacts[0].command_wrapper.name);
+    try testing.expect(std.mem.startsWith(u8, c.artifacts[0].command_wrapper.content, "#!/bin/sh"));
+    try testing.expectEqualStrings("", c.artifacts[0].command_wrapper.executable);
+}
+
+test "parseCaskJson - command_wrapper executable with args and $APPDIR beside app (vlc/gimp shape #552)" {
+    const json =
+        \\{"token":"vlc","version":"3.0","url":"https://example.com/vlc.dmg","artifacts":[
+        \\  {"app":["VLC.app"]},
+        \\  {"command_wrapper":["vlc",{"executable":"$APPDIR/VLC.app/Contents/MacOS/VLC","args":["--intf","dummy"]}]}
+        \\]}
+    ;
+    const c = try parseCaskJson(testing.allocator, json);
+    defer c.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), c.artifacts.len);
+    try testing.expectEqualStrings("VLC.app", c.artifacts[0].app);
+    const w = c.artifacts[1].command_wrapper;
+    try testing.expectEqualStrings("vlc", w.name);
+    try testing.expectEqualStrings("$APPDIR/VLC.app/Contents/MacOS/VLC", w.executable);
+    try testing.expectEqual(@as(usize, 2), w.args.len);
+    try testing.expectEqualStrings("--intf", w.args[0]);
+    try testing.expectEqualStrings("dummy", w.args[1]);
+}
+
+test "parseCaskJson - unrecognized artifact stanzas are recorded, zap is not (#552)" {
+    const json =
+        \\{"token":"x","version":"1","url":"https://example.com/x.dmg","artifacts":[
+        \\  {"mdimporter":["Foo.mdimporter"]},
+        \\  {"zap":[{"trash":"~/Library/Caches/x"}]}
+        \\]}
+    ;
+    const c = try parseCaskJson(testing.allocator, json);
+    defer c.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), c.artifacts.len);
+    try testing.expectEqual(@as(usize, 1), c.unrecognized_artifacts.len);
+    try testing.expectEqualStrings("mdimporter", c.unrecognized_artifacts[0]);
 }

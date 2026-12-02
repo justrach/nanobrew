@@ -80,7 +80,7 @@ An empty `packages` array means no newer versions were found. If a version check
 | formula only | `license` (*optional*), `bottled`, `url_kind` (`bottle` or `source`, *optional*), `dependencies`, `build_dependencies`, `caveats` (*optional*) |
 | cask only | `display_name`, `source` (`verified_upstream` or `homebrew`), `auto_updates`, `security_warnings` (`ghsa_id`, `cve_id`, `severity`, `summary`, `url`, `affected_versions`, `patched_versions`), `artifacts` |
 
-Each `artifacts` entry has a `type` (`app`, `binary`, `pkg`, `font`, `artifact`, `suite`, `installer` or `uninstall`) and, depending on the type, `path`, `source` and `target`, `executable` and `args`, or `quit` and `pkgutil`.
+Each `artifacts` entry has a `type` (`app`, `binary`, `pkg`, `font`, `artifact`, `suite`, `installer`, `uninstall` or `command_wrapper`) and, depending on the type, `path`, `source` and `target`, `executable` and `args`, or `quit` and `pkgutil`. `command_wrapper` uses `path` for the command name and `executable`/`args` when the wrapper execs a binary.
 
 ## `nb search --json <query>`
 

@@ -21,6 +21,14 @@ pub const MetadataSource = enum {
     verified_upstream,
 };
 
+pub const CommandWrapper = struct {
+    name: []const u8,
+    executable: []const u8,
+    args: []const []const u8,
+    env: []const PostField,
+    content: []const u8,
+};
+
 pub const Artifact = union(enum) {
     app: []const u8, // e.g. "Firefox.app"
     binary: struct { source: []const u8, target: []const u8 },
@@ -30,6 +38,49 @@ pub const Artifact = union(enum) {
     suite: struct { source: []const u8, target: []const u8 },
     installer_script: struct { executable: []const u8, args: []const []const u8 },
     uninstall: struct { quit: []const u8, pkgutil: []const u8 },
+    /// Homebrew `command_wrapper`: a generated script linked into prefix/bin.
+    command_wrapper: CommandWrapper,
+
+    pub fn deinit(self: Artifact, alloc: std.mem.Allocator) void {
+        switch (self) {
+            .app => |a| alloc.free(a),
+            .binary => |b| {
+                alloc.free(b.source);
+                alloc.free(b.target);
+            },
+            .pkg => |p| alloc.free(p),
+            .font => |f| alloc.free(f),
+            .artifact => |a| {
+                alloc.free(a.source);
+                alloc.free(a.target);
+            },
+            .suite => |s| {
+                alloc.free(s.source);
+                alloc.free(s.target);
+            },
+            .installer_script => |script| {
+                alloc.free(script.executable);
+                for (script.args) |arg| alloc.free(arg);
+                alloc.free(script.args);
+            },
+            .uninstall => |u| {
+                alloc.free(u.quit);
+                alloc.free(u.pkgutil);
+            },
+            .command_wrapper => |w| {
+                alloc.free(w.name);
+                alloc.free(w.executable);
+                for (w.args) |arg| alloc.free(arg);
+                alloc.free(w.args);
+                for (w.env) |pair| {
+                    alloc.free(pair.key);
+                    alloc.free(pair.value);
+                }
+                alloc.free(w.env);
+                alloc.free(w.content);
+            },
+        }
+    }
 };
 
 pub const SecurityWarning = struct {
@@ -68,6 +119,8 @@ pub const Cask = struct {
     desc: []const u8,
     auto_updates: bool,
     artifacts: []const Artifact,
+    /// Artifact object keys the parser did not understand (not including `zap`).
+    unrecognized_artifacts: []const []const u8 = &.{},
     min_macos: ?[]const u8,
     metadata_source: MetadataSource = .homebrew,
     security_warnings: []const SecurityWarning = &.{},
@@ -117,7 +170,7 @@ pub const Cask = struct {
             switch (artifact) {
                 .binary => binary_count += 1,
                 .uninstall => {},
-                .app, .pkg, .font, .artifact, .suite, .installer_script => return false,
+                .app, .pkg, .font, .artifact, .suite, .installer_script, .command_wrapper => return false,
             }
         }
         return binary_count == 1;
@@ -149,35 +202,10 @@ pub const Cask = struct {
         alloc.free(self.sha256);
         alloc.free(self.homepage);
         alloc.free(self.desc);
-        for (self.artifacts) |art| {
-            switch (art) {
-                .app => |a| alloc.free(a),
-                .binary => |b| {
-                    alloc.free(b.source);
-                    alloc.free(b.target);
-                },
-                .pkg => |p| alloc.free(p),
-                .font => |f| alloc.free(f),
-                .artifact => |a| {
-                    alloc.free(a.source);
-                    alloc.free(a.target);
-                },
-                .suite => |s| {
-                    alloc.free(s.source);
-                    alloc.free(s.target);
-                },
-                .installer_script => |script| {
-                    alloc.free(script.executable);
-                    for (script.args) |arg| alloc.free(arg);
-                    alloc.free(script.args);
-                },
-                .uninstall => |u| {
-                    alloc.free(u.quit);
-                    alloc.free(u.pkgutil);
-                },
-            }
-        }
+        for (self.artifacts) |art| art.deinit(alloc);
         alloc.free(self.artifacts);
+        for (self.unrecognized_artifacts) |key| alloc.free(key);
+        if (self.unrecognized_artifacts.len > 0) alloc.free(self.unrecognized_artifacts);
         if (self.min_macos) |m| alloc.free(m);
         for (self.security_warnings) |warning| warning.deinit(alloc);
         if (self.security_warnings.len > 0) alloc.free(self.security_warnings);

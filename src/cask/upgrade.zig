@@ -50,6 +50,17 @@ pub fn unsupportedReason(cask: Cask) ?[]const u8 {
             } else if (!relative(bin.source)) return "external binary sources cannot be rolled back";
             count += 1;
         },
+        .command_wrapper => |wrap| {
+            if (!component(wrap.name)) return "unsafe binary target";
+            if (wrap.content.len > 0) {
+                count += 1;
+            } else if (std.mem.startsWith(u8, wrap.executable, "$APPDIR/")) {
+                if (!relative(wrap.executable["$APPDIR/".len..])) return "unsafe app binary path";
+                count += 1;
+            } else if (std.mem.startsWith(u8, wrap.executable, "$HOMEBREW_PREFIX/") or relative(wrap.executable)) {
+                count += 1;
+            } else return "external binary sources cannot be rolled back";
+        },
         .pkg, .installer_script => return "external installers cannot be rolled back",
         .uninstall => |uninstall| {
             if (uninstall.pkgutil.len > 0) return "package installer receipts cannot be rolled back";
@@ -128,6 +139,55 @@ test "outdated trusts the installed bundle of an auto-updating cask" {
     try std.testing.expect(outdated("5.5.70", "5.5.76", true, null));
     try std.testing.expect(outdated("5.5.70", "5.5.76", false, "5.5.80"));
     try std.testing.expect(!outdated("5.5.76", "5.5.76", true, "5.5.70"));
+}
+
+test "unsupportedReason allows command_wrapper-only archive casks (#552)" {
+    const wrap = Cask{
+        .token = "antigravity-cli",
+        .name = "Google Antigravity CLI",
+        .version = "1.5.18,1",
+        .url = "https://example.test/cli_mac_arm64.tar.gz",
+        .sha256 = "abc",
+        .homepage = "",
+        .desc = "",
+        .auto_updates = false,
+        .artifacts = &.{.{ .command_wrapper = .{
+            .name = "agy",
+            .executable = "$HOMEBREW_PREFIX/Caskroom/antigravity-cli/1.5.18,1/antigravity",
+            .args = &.{},
+            .env = &.{},
+            .content = "",
+        } }},
+        .min_macos = null,
+    };
+    if (builtin.os.tag != .macos) {
+        try std.testing.expectEqualStrings("casks require macOS", unsupportedReason(wrap).?);
+        return;
+    }
+    try std.testing.expect(unsupportedReason(wrap) == null);
+
+    const with_app = Cask{
+        .token = "vlc",
+        .name = "VLC",
+        .version = "3.0",
+        .url = "https://example.test/vlc.dmg",
+        .sha256 = "abc",
+        .homepage = "",
+        .desc = "",
+        .auto_updates = false,
+        .artifacts = &.{
+            .{ .app = "VLC.app" },
+            .{ .command_wrapper = .{
+                .name = "vlc",
+                .executable = "$APPDIR/VLC.app/Contents/MacOS/VLC",
+                .args = &.{},
+                .env = &.{},
+                .content = "",
+            } },
+        },
+        .min_macos = null,
+    };
+    try std.testing.expect(unsupportedReason(with_app) == null);
 }
 
 fn contains(items: []const []const u8, value: []const u8) bool {
@@ -242,6 +302,12 @@ pub fn upgradeWithHooks(alloc: std.mem.Allocator, io: std.Io, requested: []const
             try addStep(a, io, &steps, destination, owned, false);
             try bins.append(a, bin.target);
         },
+        .command_wrapper => |wrap| {
+            const destination = try std.fs.path.join(a, &.{ locations.bin, wrap.name });
+            const owned = contains(old.binaries, wrap.name) and ownedBinary(io, destination, old.apps, old_payload, locations.applications);
+            try addStep(a, io, &steps, destination, owned, false);
+            try bins.append(a, wrap.name);
+        },
         else => {},
     };
     // Removed artifacts also participate, so renames in metadata leave no
@@ -300,6 +366,10 @@ fn run(a: std.mem.Allocator, io: std.Io, cask: Cask, locations: Locations, db: *
     const download = try std.fs.path.join(a, &.{ locations.journal, "download" });
     try hooks.stage(a, io, cask, payload.staged, download);
     try hooks.check(.staged, 0);
+    for (cask.artifacts) |art| if (art == .command_wrapper) {
+        const wrapper_path = try installer.writeCommandWrapper(a, io, payload.staged, art.command_wrapper);
+        a.free(wrapper_path);
+    };
     var step_index: usize = 1;
     for (cask.artifacts) |art| if (art == .app) {
         const source = try std.fs.path.join(a, &.{ payload.staged, art.app });
@@ -337,6 +407,11 @@ fn run(a: std.mem.Allocator, io: std.Io, cask: Cask, locations: Locations, db: *
             try std.Io.Dir.accessAbsolute(io, check, .{ .execute = true });
             break :blk try std.fs.path.join(a, &.{ locations.applications, rel });
         } else try std.fs.path.join(a, &.{ payload.destination, bin.source });
+        try std.Io.Dir.symLinkAbsolute(io, source, journal.steps[step_index].staged, .{});
+        step_index += 1;
+    };
+    for (cask.artifacts) |art| if (art == .command_wrapper) {
+        const source = try std.fs.path.join(a, &.{ payload.destination, ".homebrew-command-wrappers", art.command_wrapper.name });
         try std.Io.Dir.symLinkAbsolute(io, source, journal.steps[step_index].staged, .{});
         step_index += 1;
     };
