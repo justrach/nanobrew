@@ -3516,6 +3516,13 @@ fn showCaskInfo(alloc: std.mem.Allocator, stdout: anytype, stderr: anytype, name
                     if (u.quit.len > 0) stdout.print("    uninstall quit: {s}\n", .{u.quit}) catch {};
                     if (u.pkgutil.len > 0) stdout.print("    uninstall pkgutil: {s}\n", .{u.pkgutil}) catch {};
                 },
+                .command_wrapper => |w| {
+                    if (w.content.len > 0) {
+                        stdout.print("    command_wrapper: {s} (content)\n", .{w.name}) catch {};
+                    } else {
+                        stdout.print("    command_wrapper: {s} -> {s}\n", .{ w.name, w.executable }) catch {};
+                    }
+                },
             }
         }
     }
@@ -3536,6 +3543,12 @@ fn showCaskInfo(alloc: std.mem.Allocator, stdout: anytype, stderr: anytype, name
                 .suite => |v| .{ .type = "suite", .source = d(arena, v.source), .target = d(arena, v.target) },
                 .installer_script => |v| .{ .type = "installer", .executable = d(arena, v.executable), .args = dupeStrings(arena, v.args) },
                 .uninstall => |v| .{ .type = "uninstall", .quit = if (v.quit.len > 0) d(arena, v.quit) else null, .pkgutil = if (v.pkgutil.len > 0) d(arena, v.pkgutil) else null },
+                .command_wrapper => |v| .{
+                    .type = "command_wrapper",
+                    .path = d(arena, v.name),
+                    .executable = if (v.executable.len > 0) d(arena, v.executable) else null,
+                    .args = if (v.args.len > 0) dupeStrings(arena, v.args) else null,
+                },
             };
             arts.append(arena, item) catch {};
         }
@@ -4790,6 +4803,14 @@ fn runUpdate(alloc: std.mem.Allocator) void {
 /// artifacts contribute their app name; suite/artifact payloads that land in
 /// /Applications contribute the target basename (so `nb remove` cleans them up);
 /// fonts contribute the file name they get in ~/Library/Fonts.
+fn caskHasActivatableArtifacts(artifacts: []const nb.cask.Artifact) bool {
+    for (artifacts) |art| switch (art) {
+        .uninstall => {},
+        else => return true,
+    };
+    return false;
+}
+
 fn collectCaskDbEntries(
     alloc: std.mem.Allocator,
     artifacts: []const nb.cask.Artifact,
@@ -4810,6 +4831,7 @@ fn collectCaskDbEntries(
                 apps.append(alloc, std.fs.path.basename(a.target)) catch {};
             },
             .pkg, .installer_script, .uninstall => {},
+            .command_wrapper => |w| binaries.append(alloc, w.name) catch {},
         }
     }
 }
@@ -4924,6 +4946,14 @@ fn runCaskInstall(alloc: std.mem.Allocator, tokens: []const []const u8) void {
         if (cask_meta.security_warnings.len > 0) {
             stderr.print("nb: warning: upstream security advisory data is present for {s} {s}\n", .{ cask_meta.name, cask_meta.version }) catch {};
             printCaskSecurityWarnings(stderr, "    ", &cask_meta);
+        }
+        for (cask_meta.unrecognized_artifacts) |key| {
+            stderr.print("nb: {s}: unrecognized cask artifact '{s}' was ignored\n", .{ token, key }) catch {};
+        }
+        if (cask_meta.unrecognized_artifacts.len > 0 and !caskHasActivatableArtifacts(cask_meta.artifacts)) {
+            stderr.print("nb: {s}: no app or binary artifacts were installed (unrecognized stanzas were dropped)\n", .{token}) catch {};
+            had_error = true;
+            continue;
         }
 
         var cask_conflict_buf: [1024]u8 = undefined;
@@ -8148,7 +8178,18 @@ test "collectCaskDbEntries records the app and font basenames install uses (#433
     defer binaries.deinit(alloc);
     var fonts: std.ArrayList([]const u8) = .empty;
     defer fonts.deinit(alloc);
-    const artifacts = [_]nb.cask.Artifact{ .{ .app = "Sub/Foo.app" }, .{ .app = "Bar.app" }, .{ .font = "ttf/FiraCode-Regular.ttf" } };
+    const artifacts = [_]nb.cask.Artifact{
+        .{ .app = "Sub/Foo.app" },
+        .{ .app = "Bar.app" },
+        .{ .font = "ttf/FiraCode-Regular.ttf" },
+        .{ .command_wrapper = .{
+            .name = "agy",
+            .executable = "$HOMEBREW_PREFIX/Caskroom/antigravity-cli/1/antigravity",
+            .args = &.{},
+            .env = &.{},
+            .content = "",
+        } },
+    };
     collectCaskDbEntries(alloc, &artifacts, &apps, &binaries, &fonts);
     // Fonts land in ~/Library/Fonts/<basename>; the record keeps that name (#479).
     try std.testing.expectEqual(@as(usize, 1), fonts.items.len);
@@ -8156,6 +8197,8 @@ test "collectCaskDbEntries records the app and font basenames install uses (#433
     try std.testing.expectEqual(@as(usize, 2), apps.items.len);
     try std.testing.expectEqualStrings("Foo.app", apps.items[0]);
     try std.testing.expectEqualStrings("Bar.app", apps.items[1]);
+    try std.testing.expectEqual(@as(usize, 1), binaries.items.len);
+    try std.testing.expectEqualStrings("agy", binaries.items[0]);
 }
 
 test "isAppMainExecutable matches only the bundle's CFBundleExecutable (#494)" {

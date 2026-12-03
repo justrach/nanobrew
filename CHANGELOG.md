@@ -4,6 +4,9 @@ All notable changes to nanobrew are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- Casks that expose their CLI through Homebrew's `command_wrapper` stanza now generate the wrapper under `.homebrew-command-wrappers/` and link it into `prefix/bin`, so commands such as `agy` from `antigravity-cli` are installed. Unrecognized artifact stanzas are warned about instead of being dropped silently; an install that records no activatable artifacts after dropping some now fails. Reported by @StayBlue. (#552)
+
 ## [0.1.217] - 2026-11-23
 
 ### Added

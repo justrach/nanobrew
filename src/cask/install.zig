@@ -12,7 +12,12 @@ const paths = @import("../platform/paths.zig");
 const fetch = @import("../net/fetch.zig");
 const telemetry = @import("../telemetry/client.zig");
 const ownedBinary = @import("upgrade.zig").ownedBinary;
+const command_wrapper = @import("wrapper.zig");
 const builtin = @import("builtin");
+
+test {
+    _ = command_wrapper;
+}
 
 const PREFIX = paths.PREFIX;
 const CASKROOM_DIR = paths.CASKROOM_DIR;
@@ -591,6 +596,47 @@ pub fn installCask(alloc: std.mem.Allocator, io: std.Io, cask: Cask) !void {
                 };
             },
             .uninstall => {}, // only used during removal
+            .command_wrapper => |wrap| {
+                const wrapper_path = writeCommandWrapper(alloc, lib_io, caskroom_path, wrap) catch {
+                    writeArtifactWarning(lib_io, "nb: failed to write command_wrapper script\n");
+                    any_artifact_failed = true;
+                    continue;
+                };
+                defer alloc.free(wrapper_path);
+                if (wrap.executable.len > 0) {
+                    const executable = command_wrapper.rewritePlaceholders(alloc, wrap.executable, PREFIX, APPLICATIONS_DIR) catch {
+                        any_artifact_failed = true;
+                        continue;
+                    };
+                    defer alloc.free(executable);
+                    std.Io.Dir.accessAbsolute(lib_io, executable, .{}) catch {
+                        var _b: [1024]u8 = undefined;
+                        const _m = std.fmt.bufPrint(&_b, "nb: command_wrapper executable {s} not found; skipping {s}\n", .{ executable, wrap.name }) catch "nb: command_wrapper executable not found\n";
+                        std.Io.File.stderr().writeStreamingAll(lib_io, _m) catch {};
+                        any_artifact_failed = true;
+                        continue;
+                    };
+                }
+                var link_buf: [512]u8 = undefined;
+                const link_path = std.fmt.bufPrint(&link_buf, "{s}/bin/{s}", .{ PREFIX, wrap.name }) catch continue;
+                ensureDestinationAvailable(lib_io, link_path) catch |err| {
+                    if (err == error.DestinationAlreadyExists) {
+                        writeDestinationConflict(lib_io, "binary link", link_path);
+                    } else {
+                        var _b: [512]u8 = undefined;
+                        const _m = std.fmt.bufPrint(&_b, "nb: could not inspect binary link {s}: {}\n", .{ link_path, err }) catch "nb: could not inspect binary link\n";
+                        std.Io.File.stderr().writeStreamingAll(lib_io, _m) catch {};
+                    }
+                    any_artifact_failed = true;
+                    continue;
+                };
+                std.Io.Dir.symLinkAbsolute(lib_io, wrapper_path, link_path, .{}) catch |err| {
+                    var _b: [512]u8 = undefined;
+                    const _m = std.fmt.bufPrint(&_b, "nb: symlink failed for {s}: {}\n", .{ wrap.name, err }) catch "nb: symlink failed\n";
+                    std.Io.File.stderr().writeStreamingAll(lib_io, _m) catch {};
+                    any_artifact_failed = true;
+                };
+            },
         }
     }
 
@@ -1253,6 +1299,28 @@ fn prepareStagedBinary(io: std.Io, staged: []const u8, relative: []const u8) !vo
     if (std.c.fchmod(file.handle, 0o755) != 0) return error.ArtifactFailed;
 }
 
+pub fn writeCommandWrapper(alloc: std.mem.Allocator, io: std.Io, caskroom_path: []const u8, wrap: @import("../api/cask.zig").CommandWrapper) ![]u8 {
+    const script = try command_wrapper.render(alloc, .{
+        .name = wrap.name,
+        .executable = wrap.executable,
+        .args = wrap.args,
+        .env = wrap.env,
+        .content = wrap.content,
+    }, PREFIX, APPLICATIONS_DIR);
+    defer alloc.free(script);
+    const dir = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ caskroom_path, command_wrapper.dir_name });
+    defer alloc.free(dir);
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, wrap.name });
+    errdefer alloc.free(path);
+    std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .permissions = .executable_file });
+    defer file.close(io);
+    try file.writeStreamingAll(io, script);
+    if (std.c.fchmod(file.handle, 0o555) != 0) return error.ArtifactFailed;
+    return path;
+}
+
 fn commitStagedArchive(io: std.Io, extracted: []const u8, destination: []const u8) !void {
     // rename replaces only an empty destination directory. A populated version
     // is never merged, which prevents mixed-version helpers on reinstall.
@@ -1365,6 +1433,18 @@ fn firstInstallConflictIn(
                 }
             },
             .pkg, .installer_script, .uninstall => {},
+            .command_wrapper => |wrap| {
+                if (std.mem.indexOf(u8, wrap.name, "..") != null or
+                    std.mem.indexOfScalar(u8, wrap.name, '/') != null)
+                {
+                    return error.UnsafePath;
+                }
+                var dst_buf: [512]u8 = undefined;
+                const dst = std.fmt.bufPrint(&dst_buf, "{s}/bin/{s}", .{ PREFIX, wrap.name }) catch return error.PathTooLong;
+                if (try pathExistsNoFollow(io, dst)) {
+                    return try destinationConflict("binary link", dst, conflict_buf);
+                }
+            },
         }
     }
     return null;
@@ -2083,6 +2163,34 @@ test "failed cask install keeps the Caskroom payload of an earlier install (#451
     try std.testing.expect(v != null);
     try std.testing.expectEqualStrings("1.0", v.?);
     try tmp.dir.access(io, "foo/1.0/foo-cli", .{});
+}
+
+test "writeCommandWrapper emits Homebrew's wrapper layout and script (#552)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..n];
+    try tmp.dir.writeFile(io, .{ .sub_path = "antigravity", .data = "#!/bin/sh\necho agy\n" });
+
+    const wrap = @import("../api/cask.zig").CommandWrapper{
+        .name = "agy",
+        .executable = "$HOMEBREW_PREFIX/Caskroom/antigravity-cli/1.0/antigravity",
+        .args = &.{},
+        .env = &.{.{ .key = "AGY_CLI_DISABLE_AUTO_UPDATE", .value = "true" }},
+        .content = "",
+    };
+    const path = try writeCommandWrapper(a, io, root, wrap);
+    defer a.free(path);
+    try tmp.dir.access(io, ".homebrew-command-wrappers/agy", .{});
+    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
+    var buf: [512]u8 = undefined;
+    const got = buf[0..try file.readPositionalAll(io, &buf, 0)];
+    try std.testing.expect(std.mem.indexOf(u8, got, "AGY_CLI_DISABLE_AUTO_UPDATE=\"true\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "exec \"/opt/nanobrew/prefix/Caskroom/antigravity-cli/1.0/antigravity\"") != null);
 }
 
 test "archive staging preserves helpers resources and literal font names (#371 #373 #376)" {

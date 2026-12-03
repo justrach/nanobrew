@@ -402,34 +402,7 @@ fn caskFromResolvedFields(
     errdefer freeCaskSecurityWarnings(alloc, security_warnings);
     const artifacts = try caskArtifactsFromRecord(alloc, artifact_rules);
     errdefer {
-        for (artifacts) |artifact| {
-            switch (artifact) {
-                .app => |app| alloc.free(app),
-                .pkg => |pkg| alloc.free(pkg),
-                .font => |font| alloc.free(font),
-                .artifact => |artifact_rule| {
-                    alloc.free(artifact_rule.source);
-                    alloc.free(artifact_rule.target);
-                },
-                .suite => |suite| {
-                    alloc.free(suite.source);
-                    alloc.free(suite.target);
-                },
-                .installer_script => |script| {
-                    alloc.free(script.executable);
-                    for (script.args) |arg| alloc.free(arg);
-                    alloc.free(script.args);
-                },
-                .binary => |bin| {
-                    alloc.free(bin.source);
-                    alloc.free(bin.target);
-                },
-                .uninstall => |uninstall| {
-                    alloc.free(uninstall.quit);
-                    alloc.free(uninstall.pkgutil);
-                },
-            }
-        }
+        for (artifacts) |artifact| artifact.deinit(alloc);
         alloc.free(artifacts);
     }
 
@@ -534,34 +507,7 @@ fn caskArtifactsFromRecord(alloc: std.mem.Allocator, rules: []const registry_mod
     var artifacts: std.ArrayList(Artifact) = .empty;
     defer artifacts.deinit(alloc);
     errdefer {
-        for (artifacts.items) |artifact| {
-            switch (artifact) {
-                .app => |app| alloc.free(app),
-                .pkg => |pkg| alloc.free(pkg),
-                .font => |font| alloc.free(font),
-                .artifact => |artifact_rule| {
-                    alloc.free(artifact_rule.source);
-                    alloc.free(artifact_rule.target);
-                },
-                .suite => |suite| {
-                    alloc.free(suite.source);
-                    alloc.free(suite.target);
-                },
-                .installer_script => |script| {
-                    alloc.free(script.executable);
-                    for (script.args) |arg| alloc.free(arg);
-                    alloc.free(script.args);
-                },
-                .binary => |bin| {
-                    alloc.free(bin.source);
-                    alloc.free(bin.target);
-                },
-                .uninstall => |uninstall| {
-                    alloc.free(uninstall.quit);
-                    alloc.free(uninstall.pkgutil);
-                },
-            }
-        }
+        for (artifacts.items) |artifact| artifact.deinit(alloc);
     }
 
     for (rules) |rule| {
