@@ -748,6 +748,35 @@ pub const Database = struct {
         return &.{};
     }
 
+    /// Keep only the `keep` most recent history entries per package (#554).
+    /// `nb cleanup` treats every history SHA as live, so dropping the oldest
+    /// entries is what lets the following orphan sweep reclaim their
+    /// `store/<sha>` payloads. At least one entry is always retained, because
+    /// `nb rollback` resolves the previous version from the newest entry with a
+    /// different version. Returns the number of entries dropped (or, in
+    /// dry-run mode, that would be dropped).
+    pub fn pruneHistory(self: *Database, keep: usize, dry_run: bool) usize {
+        const target = @max(keep, 1);
+        var dropped: usize = 0;
+        var it = self.history.iterator();
+        while (it.next()) |entry| {
+            const list = entry.value_ptr;
+            if (list.items.len <= target) continue;
+            const remove_count = list.items.len - target;
+            dropped += remove_count;
+            if (dry_run) continue;
+            for (list.items[0..remove_count]) |old| {
+                self.alloc.free(old.version);
+                self.alloc.free(old.sha256);
+                if (old.source_token) |token| self.alloc.free(token);
+            }
+            std.mem.copyForwards(HistoryEntry, list.items[0..target], list.items[remove_count..]);
+            list.shrinkRetainingCapacity(target);
+        }
+        if (dropped > 0 and !dry_run) self.dirty = true;
+        return dropped;
+    }
+
     pub fn recordDebInstall(self: *Database, name: []const u8, version: []const u8, sha256: []const u8, files: []const []const u8) !void {
         var ts_now: std.c.timespec = undefined;
         _ = std.c.clock_gettime(.REALTIME, &ts_now);
@@ -1102,6 +1131,81 @@ test "writeJsonEscaped blocks JSON injection payload" {
         }
     }
     try testing.expectEqual(@as(usize, 0), unescaped_quotes);
+}
+
+test "pruneHistory keeps the newest versions and frees the rest (#554)" {
+    const a = testing.allocator;
+    var db: Database = .{
+        .alloc = a,
+        .kegs = .empty,
+        .casks = .empty,
+        .debs = .empty,
+        .history = std.StringHashMap(std.ArrayList(HistoryEntry)).init(a),
+    };
+    defer {
+        db.dirty = false; // never write the real database from a test
+        db.close();
+    }
+
+    const versions = [_][]const u8{ "1.0", "1.1", "1.2", "1.3", "1.4" };
+    for (versions, 0..) |v, i| {
+        var sha_buf: [16]u8 = undefined;
+        const sha = try std.fmt.bufPrint(&sha_buf, "sha-{d}", .{i});
+        try db.pushHistory("pkg", .{
+            .name = "pkg",
+            .version = v,
+            .sha256 = sha,
+            .source_token = if (i == 0) "user/tap/pkg" else null,
+        });
+    }
+    try testing.expectEqual(@as(usize, 5), db.getHistory("pkg").len);
+    try testing.expectEqualStrings("user/tap/pkg", db.getHistory("pkg")[0].source_token.?);
+
+    // A dry run reports what it would drop without mutating or dirtying the DB.
+    try testing.expectEqual(@as(usize, 3), db.pruneHistory(2, true));
+    try testing.expectEqual(@as(usize, 5), db.getHistory("pkg").len);
+    try testing.expect(!db.dirty);
+
+    try testing.expectEqual(@as(usize, 3), db.pruneHistory(2, false));
+    const kept = db.getHistory("pkg");
+    try testing.expectEqual(@as(usize, 2), kept.len);
+    try testing.expectEqualStrings("1.3", kept[0].version);
+    try testing.expectEqualStrings("sha-3", kept[0].sha256);
+    try testing.expectEqualStrings("1.4", kept[1].version);
+    try testing.expect(kept[0].source_token == null);
+    try testing.expect(db.dirty);
+
+    // A second pass has nothing left to drop.
+    try testing.expectEqual(@as(usize, 0), db.pruneHistory(2, false));
+    try testing.expectEqual(@as(usize, 2), db.getHistory("pkg").len);
+}
+
+test "pruneHistory always keeps one rollback entry and skips short histories (#554)" {
+    const a = testing.allocator;
+    var db: Database = .{
+        .alloc = a,
+        .kegs = .empty,
+        .casks = .empty,
+        .debs = .empty,
+        .history = std.StringHashMap(std.ArrayList(HistoryEntry)).init(a),
+    };
+    defer {
+        db.dirty = false;
+        db.close();
+    }
+
+    for ([_][]const u8{ "1.0", "1.1" }) |v| {
+        try db.pushHistory("kept", .{ .name = "kept", .version = v, .sha256 = "sha" });
+    }
+    try db.pushHistory("short", .{ .name = "short", .version = "9.9", .sha256 = "sha-short" });
+
+    // A zero retention window still keeps one entry: `nb rollback` needs it.
+    try testing.expectEqual(@as(usize, 1), db.pruneHistory(0, false));
+    try testing.expectEqual(@as(usize, 1), db.getHistory("kept").len);
+    try testing.expectEqualStrings("1.1", db.getHistory("kept")[0].version);
+    // A history shorter than the window is untouched.
+    try testing.expectEqual(@as(usize, 1), db.getHistory("short").len);
+    try testing.expectEqualStrings("9.9", db.getHistory("short")[0].version);
 }
 
 test "legacy records default to unknown probe evidence" {

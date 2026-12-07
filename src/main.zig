@@ -5549,9 +5549,19 @@ fn runCleanup(alloc: std.mem.Allocator, args: []const []const u8) void {
     const stdout = StdoutWriter{};
     var dry_run = false;
     var prune_kegs = false;
+    var prune_history: ?usize = null;
     for (args) |arg| {
         if (std.mem.eql(u8, arg, "--dry-run") or std.mem.eql(u8, arg, "-n")) dry_run = true;
         if (std.mem.eql(u8, arg, "--prune-kegs")) prune_kegs = true;
+        if (std.mem.startsWith(u8, arg, "--prune-history")) {
+            // `--prune-history[=N]`, default 3: keep the newest N versions of
+            // each package's rollback history so the orphan sweep below can
+            // reclaim the payloads of the rest (#554).
+            prune_history = if (std.mem.indexOfScalar(u8, arg, '=')) |eq|
+                (std.fmt.parseInt(usize, arg[eq + 1 ..], 10) catch 3)
+            else
+                3;
+        }
     }
     var reclaimed: u64 = 0;
 
@@ -5569,6 +5579,15 @@ fn runCleanup(alloc: std.mem.Allocator, args: []const []const u8) void {
 
     // 1b. Keg trees parked for deferred removal whose reaper never ran.
     if (!dry_run) nb.purge.sweep(g_io);
+
+    // 1c. Rollback history beyond the retention window — opt-in, because it
+    //     mutates the DB and gives up older rollback targets (#554). A pruned
+    //     entry stops counting as live for the sweep below.
+    if (prune_history) |keep| {
+        stdout.print("  Checking rollback history (keeping {d} version(s) per package)...\n", .{keep}) catch {};
+        const dropped = pruneHistoryEntries(alloc, keep, dry_run, stdout);
+        if (dropped == 0) stdout.print("    (history already within the retention window)\n", .{}) catch {};
+    }
 
     // 2. Orphaned blobs and store entries
     stdout.print("  Checking orphaned entries...\n", .{}) catch {};
@@ -5594,6 +5613,9 @@ fn runCleanup(alloc: std.mem.Allocator, args: []const []const u8) void {
     }
     if (!prune_kegs) {
         stdout.print("    (run with --prune-kegs to also remove phantom DB entries flagged by `nb doctor`)\n", .{}) catch {};
+    }
+    if (prune_history == null) {
+        stdout.print("    (run with --prune-history[=N] to drop old rollback versions and reclaim their payloads)\n", .{}) catch {};
     }
 }
 
@@ -5765,6 +5787,23 @@ fn cleanupCacheDir(dir_path: []const u8, dry_run: bool, reclaimed: *u64, stdout:
     }
 }
 
+/// Trim each package's rollback history to its `keep` newest entries (#554).
+/// The database is written only when entries are actually dropped.
+fn pruneHistoryEntries(alloc: std.mem.Allocator, keep: usize, dry_run: bool, stdout: anytype) usize {
+    var db = nb.database.Database.open(alloc) catch return 0;
+    // close() persists the database when it is dirty.
+    defer db.close();
+    const dropped = db.pruneHistory(keep, dry_run);
+    if (dropped > 0) {
+        stdout.print("  {s} {d} old history {s}\n", .{
+            if (dry_run) "Would drop" else "Dropped",
+            dropped,
+            if (dropped == 1) "entry" else "entries",
+        }) catch {};
+    }
+    return dropped;
+}
+
 fn cleanupOrphans(alloc: std.mem.Allocator, dry_run: bool, reclaimed: *u64, stdout: anytype) void {
     var db = nb.database.Database.open(alloc) catch return;
     defer db.close();
@@ -5807,41 +5846,53 @@ fn cleanupOrphans(alloc: std.mem.Allocator, dry_run: bool, reclaimed: *u64, stdo
         }
     } else |_| {}
 
-    if (std.Io.Dir.openDirAbsolute(g_io, ROOT ++ "/store", .{ .iterate = true })) |d| {
-        var dir = d;
-        defer dir.close(g_io);
-        var iter = dir.iterate();
-        while (iter.next(g_io) catch null) |entry| {
-            if (entry.kind != .directory) continue;
-            if (!valid_shas.contains(entry.name)) {
-                var path_buf: [1024]u8 = undefined;
-                const path = std.fmt.bufPrint(&path_buf, "{s}/store/{s}", .{ ROOT, entry.name }) catch continue;
-                // Estimate store entry size by summing file sizes one level deep
-                const store_size: u64 = blk: {
-                    var sub = std.Io.Dir.openDirAbsolute(g_io, path, .{ .iterate = true }) catch break :blk 0;
-                    defer sub.close(g_io);
-                    var sub_iter = sub.iterate();
-                    var total: u64 = 0;
-                    while (sub_iter.next(g_io) catch null) |sub_entry| {
-                        if (sub_entry.kind != .file and sub_entry.kind != .sym_link) continue;
-                        var fbuf: [1024]u8 = undefined;
-                        const fpath = std.fmt.bufPrint(&fbuf, "{s}/{s}", .{ path, sub_entry.name }) catch continue;
-                        const f = std.Io.Dir.openFileAbsolute(g_io, fpath, .{}) catch continue;
-                        defer f.close(g_io);
-                        const stat = f.stat(g_io) catch continue;
-                        total += stat.size;
-                    }
-                    break :blk total;
-                };
-                reclaimed.* += store_size;
-                if (dry_run) {
-                    stdout.print("  Would remove orphaned store entry: {s}\n", .{entry.name}) catch {};
-                } else {
-                    std.Io.Dir.cwd().deleteTree(g_io, path) catch {};
-                }
+    cleanupPayloadDir(ROOT ++ "/store", &valid_shas, dry_run, reclaimed, stdout);
+    // Relocated snapshots were never swept at all, so they outlived even their
+    // own store entry (#554).
+    cleanupPayloadDir(ROOT ++ "/store-relocated", &valid_shas, dry_run, reclaimed, stdout);
+}
+
+/// Delete `<dir>/<sha>` payload trees whose SHA is neither installed nor live in
+/// history. Shared by `store/` and `store-relocated/` (#554).
+fn cleanupPayloadDir(
+    dir_path: []const u8,
+    valid_shas: *const std.StringHashMap(void),
+    dry_run: bool,
+    reclaimed: *u64,
+    stdout: anytype,
+) void {
+    var dir = std.Io.Dir.openDirAbsolute(g_io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(g_io);
+    var iter = dir.iterate();
+    while (iter.next(g_io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        if (valid_shas.contains(entry.name)) continue;
+        var path_buf: [1024]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, entry.name }) catch continue;
+        // Estimate the payload size by summing file sizes one level deep.
+        const payload_size: u64 = blk: {
+            var sub = std.Io.Dir.openDirAbsolute(g_io, path, .{ .iterate = true }) catch break :blk 0;
+            defer sub.close(g_io);
+            var sub_iter = sub.iterate();
+            var total: u64 = 0;
+            while (sub_iter.next(g_io) catch null) |sub_entry| {
+                if (sub_entry.kind != .file and sub_entry.kind != .sym_link) continue;
+                var fbuf: [1024]u8 = undefined;
+                const fpath = std.fmt.bufPrint(&fbuf, "{s}/{s}", .{ path, sub_entry.name }) catch continue;
+                const f = std.Io.Dir.openFileAbsolute(g_io, fpath, .{}) catch continue;
+                defer f.close(g_io);
+                const stat = f.stat(g_io) catch continue;
+                total += stat.size;
             }
+            break :blk total;
+        };
+        reclaimed.* += payload_size;
+        if (dry_run) {
+            stdout.print("  Would remove orphaned payload: {s}\n", .{path}) catch {};
+        } else {
+            std.Io.Dir.cwd().deleteTree(g_io, path) catch {};
         }
-    } else |_| {}
+    }
 }
 // ── nb rollback ──
 
