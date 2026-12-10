@@ -214,7 +214,12 @@ const Blackhole = struct {
         try setNonblocking(probe_fd, true);
         _ = posix.system.connect(probe_fd, &tstorage.any, tlen);
         var fds = [_]posix.pollfd{.{ .fd = probe_fd, .events = posix.POLL.OUT, .revents = 0 }};
-        if (posix.system.poll(&fds, 1, 300) != 0) return error.BlackholeFixtureAnswered;
+        // A host that answers anyway — newer XNU completing the handshake, a
+        // packet filter, or a drained accept queue — cannot emulate a
+        // blackhole. Skip like the socket/bind/listen guards above instead of
+        // failing on a machine quirk; where the fixture holds, these tests
+        // still run and still fail on a real regression.
+        if (posix.system.poll(&fds, 1, 300) != 0) return error.SkipZigTest;
         return self;
     }
 
