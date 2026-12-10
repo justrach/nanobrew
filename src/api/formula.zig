@@ -172,12 +172,84 @@ pub fn bottleTagCompatible(tag: []const u8) bool {
     return bottleTagCompatibleWithMacos(tag, runningMacosMajor());
 }
 
+pub fn selectBottleTag(files: std.json.ObjectMap, macos_major: ?u32) ?[]const u8 {
+    if (files.contains(BOTTLE_TAG) and
+        (@import("builtin").os.tag != .macos or bottleTagCompatibleWithMacos(BOTTLE_TAG, macos_major)))
+        return BOTTLE_TAG;
+    for (BOTTLE_FALLBACKS) |tag| {
+        if (files.contains(tag) and
+            (@import("builtin").os.tag != .macos or bottleTagCompatibleWithMacos(tag, macos_major)))
+            return tag;
+    }
+    return null;
+}
+
+pub const MacosDependencyFallbacks = struct {
+    entries: []const std.json.Value = &.{},
+    bounds: []const std.json.Value = &.{},
+    macos_major: ?u32 = null,
+    index: usize = 0,
+
+    pub fn init(root: std.json.ObjectMap, running_major: ?u32) MacosDependencyFallbacks {
+        const entries = root.get("uses_from_macos") orelse return .{};
+        const bounds = root.get("uses_from_macos_bounds") orelse return .{};
+        if (entries != .array or bounds != .array or bounds.array.items.len == 0) return .{};
+
+        // Older bottles can link a packaged library even on newer hosts.
+        const bottle_major = blk: {
+            const bottle = getObject(root, "bottle") orelse break :blk null;
+            const stable = getObject(bottle, "stable") orelse break :blk null;
+            const files = getObject(stable, "files") orelse break :blk null;
+            const tag = selectBottleTag(files, running_major) orelse break :blk null;
+            break :blk bottleTagMinimumMacos(tag);
+        };
+        return .{
+            .entries = entries.array.items,
+            .bounds = bounds.array.items,
+            .macos_major = bottle_major orelse running_major,
+        };
+    }
+
+    pub fn next(self: *MacosDependencyFallbacks) ?[]const u8 {
+        while (self.index < @min(self.entries.len, self.bounds.len)) {
+            const entry = self.entries[self.index];
+            const bound = self.bounds[self.index];
+            self.index += 1;
+            if (entry != .string or bound != .object) continue;
+            const since = bound.object.get("since") orelse continue;
+            if (since != .string or !bottleTagCompatibleWithMacos(since.string, self.macos_major))
+                return entry.string;
+        }
+        return null;
+    }
+
+    fn getObject(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
+        const value = obj.get(key) orelse return null;
+        return if (value == .object) value.object else null;
+    }
+};
+
 pub fn preferredCompatibleBottleTag() []const u8 {
     if (bottleTagCompatible(BOTTLE_TAG)) return BOTTLE_TAG;
     for (BOTTLE_FALLBACKS) |tag| {
         if (bottleTagCompatible(tag)) return tag;
     }
     return "all";
+}
+
+test "macOS dependency fallback honors the selected bottle's OS" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+
+    const json =
+        \\{"uses_from_macos":[{"bison":"build"},"curl","ncurses","libedit"],
+        \\"uses_from_macos_bounds":[{"since":"sonoma"},{"since":"sonoma"},{"since":"monterey"},{}],
+        \\"bottle":{"stable":{"files":{"arm64_ventura":{},"ventura":{},"all":{}}}}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    var fallbacks = MacosDependencyFallbacks.init(parsed.value.object, 15);
+    try std.testing.expectEqualStrings("curl", fallbacks.next().?);
+    try std.testing.expect(fallbacks.next() == null);
 }
 
 test "Monterey rejects newer bottles on both architectures" {
