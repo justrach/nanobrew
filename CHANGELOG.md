@@ -4,6 +4,9 @@ All notable changes to nanobrew are documented here.
 
 ## [Unreleased]
 
+### Added
+- `nb install --cask user/tap/name` also finds a cask in the `user/tap` repository itself (`Casks/name.rb`) when `homebrew-tap` has none, as `brew tap user/tap https://github.com/user/tap` does. `homebrew-tap` is still looked up first; only a definite 404 moves on, so a rate limit, refused request or network failure is reported as such instead of "not found". Tap names that could change the URL path are refused.
+
 ### Fixed
 - Casks that expose their CLI through Homebrew's `command_wrapper` stanza now generate the wrapper under `.homebrew-command-wrappers/` and link it into `prefix/bin`, so commands such as `agy` from `antigravity-cli` are installed. Unrecognized artifact stanzas are warned about instead of being dropped silently; an install that records no activatable artifacts after dropping some now fails. Reported by @StayBlue. (#552)
 
