@@ -6,17 +6,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const fetch = @import("../net/fetch.zig");
+const formula_api = @import("formula.zig");
 const FORMULA_LIST_URL = "https://formulae.brew.sh/api/formula.json";
 const CASK_LIST_URL = "https://formulae.brew.sh/api/cask.json";
 const paths = @import("../platform/paths.zig");
 const CACHE_DIR = paths.API_CACHE_DIR;
 const FORMULA_CACHE = CACHE_DIR ++ "/_formula_list.json";
 const CASK_CACHE = CACHE_DIR ++ "/_cask_list.json";
-// v5 adds platform-aware formula dependency lists plus a validated row-count
-// footer and atomic writes, so a torn sidecar cannot make a miss authoritative.
-const FORMULA_IDX = FORMULA_CACHE ++ ".idx.v5";
-const CASK_IDX = CASK_CACHE ++ ".idx.v5";
-const INDEX_FOOTER_PREFIX = "#nanobrew-index-v5\t";
+// v6 rebuilds indexes containing dependencies already supplied by macOS.
+const FORMULA_IDX = FORMULA_CACHE ++ ".idx.v6";
+const CASK_IDX = CASK_CACHE ++ ".idx.v6";
+const INDEX_FOOTER_PREFIX = "#nanobrew-index-v6\t";
 const CACHE_TTL_NS = 3600 * std.time.ns_per_s; // 1 hour
 
 pub const SearchResult = struct {
@@ -432,6 +432,7 @@ fn buildIndexTsv(alloc: std.mem.Allocator, json: []const u8, kind: ListKind) ![]
         .cask => "token",
     };
 
+    const macos_major = formula_api.runningMacosMajor();
     var row_count: usize = 0;
     while (true) {
         switch (try scanner.next()) {
@@ -448,6 +449,7 @@ fn buildIndexTsv(alloc: std.mem.Allocator, json: []const u8, kind: ListKind) ![]
         var version: []const u8 = "";
         var revision: u32 = 0;
         var dependencies: std.ArrayList(u8) = .empty;
+        var has_macos_bounds = false;
         defer dependencies.deinit(alloc);
         var name_owned: ?[]u8 = null;
         var desc_owned: ?[]u8 = null;
@@ -477,42 +479,25 @@ fn buildIndexTsv(alloc: std.mem.Allocator, json: []const u8, kind: ListKind) ![]
                 captureString(&scanner, alloc, &name, &name_owned) catch return error.UnexpectedJson;
             } else if (std.mem.eql(u8, key, "desc")) {
                 captureString(&scanner, alloc, &desc, &desc_owned) catch return error.UnexpectedJson;
-            } else if (kind == .formula and
-                (std.mem.eql(u8, key, "dependencies") or
-                    (builtin.os.tag == .macos and std.mem.eql(u8, key, "uses_from_macos"))))
-            {
+            } else if (kind == .formula and std.mem.eql(u8, key, "dependencies")) {
                 if ((try scanner.next()) != .array_begin) return error.UnexpectedJson;
                 while (true) {
-                    const dep_token = try scanner.nextAlloc(alloc, .alloc_if_needed);
-                    switch (dep_token) {
+                    switch (try scanner.nextAlloc(alloc, .alloc_if_needed)) {
                         .array_end => break,
-                        .string => |dep| {
-                            if (dependencies.items.len > 0) try dependencies.append(alloc, ',');
-                            try appendSanitized(&dependencies, alloc, dep);
-                        },
+                        .string => |dep| try appendDependency(&dependencies, alloc, dep),
                         .allocated_string => |dep| {
                             defer alloc.free(dep);
-                            if (dependencies.items.len > 0) try dependencies.append(alloc, ',');
-                            try appendSanitized(&dependencies, alloc, dep);
-                        },
-                        // Homebrew also uses objects such as {"bison":"build"}
-                        // in uses_from_macos. Formula parsing ignores those
-                        // build-only entries, so mirror that behavior here.
-                        .object_begin => while (true) {
-                            const object_token = try scanner.nextAlloc(alloc, .alloc_if_needed);
-                            switch (object_token) {
-                                .object_end => break,
-                                .string => try scanner.skipValue(),
-                                .allocated_string => |object_key| {
-                                    defer alloc.free(object_key);
-                                    try scanner.skipValue();
-                                },
-                                else => return error.UnexpectedJson,
-                            }
+                            try appendDependency(&dependencies, alloc, dep);
                         },
                         else => return error.UnexpectedJson,
                     }
                 }
+            } else if (kind == .formula and builtin.os.tag == .macos and
+                std.mem.eql(u8, key, "uses_from_macos_bounds"))
+            {
+                const bounds_start = scanner.cursor;
+                try scanner.skipValue();
+                has_macos_bounds = std.mem.indexOfScalar(u8, json[bounds_start..scanner.cursor], ':') != null;
             } else if (kind == .formula and std.mem.eql(u8, key, "versions")) {
                 if ((try scanner.next()) != .object_begin) continue;
                 while (true) {
@@ -555,6 +540,17 @@ fn buildIndexTsv(alloc: std.mem.Allocator, json: []const u8, kind: ListKind) ![]
         const entry_end = scanner.cursor;
 
         if (name.len == 0) continue;
+        if (has_macos_bounds) {
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json[entry_start..entry_end], .{});
+            defer parsed.deinit();
+            var fallbacks = formula_api.MacosDependencyFallbacks.init(parsed.value.object, macos_major);
+            while (fallbacks.next()) |dep| {
+                var existing = std.mem.splitScalar(u8, dependencies.items, ',');
+                while (existing.next()) |item| {
+                    if (std.mem.eql(u8, item, dep)) break;
+                } else try appendDependency(&dependencies, alloc, dep);
+            }
+        }
         try out.appendSlice(alloc, name);
         try out.append(alloc, '\t');
         try appendSanitized(&out, alloc, version);
@@ -569,6 +565,11 @@ fn buildIndexTsv(alloc: std.mem.Allocator, json: []const u8, kind: ListKind) ![]
 
     try out.print(alloc, "{s}{d}\n", .{ INDEX_FOOTER_PREFIX, row_count });
     return out.toOwnedSlice(alloc);
+}
+
+fn appendDependency(deps: *std.ArrayList(u8), alloc: std.mem.Allocator, name: []const u8) !void {
+    if (deps.items.len > 0) try deps.append(alloc, ',');
+    try appendSanitized(deps, alloc, name);
 }
 
 fn appendSanitized(out: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) !void {
@@ -669,7 +670,7 @@ const testing = std.testing;
 
 test "buildIndexTsv - formula entries become rows with valid entry offsets" {
     const json =
-        \\[{"name":"ripgrep","desc":"Search tool","versions":{"stable":"14.1.1","head":"HEAD"},"revision":0,"dependencies":["pcre2"],"uses_from_macos":["libedit",{"bison":"build"}]},
+        \\[{"name":"ripgrep","desc":"Search tool","versions":{"stable":"14.1.1","head":"HEAD"},"revision":0,"dependencies":["pcre2","ncurses"],"uses_from_macos":["curl",{"bison":"build"}]},
         \\ {"name":"weird","desc":"tab\there","versions":{"stable":"1.0"},"revision":2,"bottle":{"stable":{"rebuild":1}}}]
     ;
     const tsv = try buildIndexTsv(testing.allocator, json, .formula);
@@ -681,7 +682,7 @@ test "buildIndexTsv - formula entries become rows with valid entry offsets" {
     try testing.expect(std.mem.startsWith(u8, row1, "ripgrep\t14.1.1\tSearch tool\t"));
     var row1_cols = std.mem.splitScalar(u8, row1, '\t');
     for (0..5) |_| _ = row1_cols.next();
-    try testing.expectEqualStrings(if (builtin.os.tag == .macos) "pcre2,libedit" else "pcre2", row1_cols.next().?);
+    try testing.expectEqualStrings("pcre2,ncurses", row1_cols.next().?);
     const row2 = lines.next().?;
     try testing.expect(std.mem.startsWith(u8, row2, "weird\t1.0_2\ttab here\t"));
 
@@ -704,6 +705,21 @@ test "buildIndexTsv - formula entries become rows with valid entry offsets" {
     try testing.expect(findEntryRange(tsv, "nope") == null);
 }
 
+test "buildIndexTsv keeps an older bottle's bounded macOS dependency" {
+    if (builtin.os.tag != .macos or (formula_api.runningMacosMajor() orelse 0) < 14)
+        return error.SkipZigTest;
+
+    const json =
+        \\ [{"name":"example","versions":{"stable":"1.0"},"dependencies":["ncurses"],
+        \\"uses_from_macos":["curl","libedit"],"uses_from_macos_bounds":[{"since":"sonoma"},{}],
+        \\"bottle":{"stable":{"files":{"arm64_ventura":{},"ventura":{},"all":{}}}}}]
+    ;
+    const tsv = try buildIndexTsv(testing.allocator, json, .formula);
+    defer testing.allocator.free(tsv);
+    const row = std.mem.sliceTo(tsv, '\n');
+    try testing.expect(std.mem.endsWith(u8, row, "\tncurses,curl"));
+}
+
 test "buildIndexTsv - cask entries use token and version" {
     const json =
         \\[{"token":"raycast","name":["Raycast"],"version":"1.101.1","desc":"Launcher"}]
@@ -717,11 +733,11 @@ test "buildIndexTsv - cask entries use token and version" {
 }
 
 test "validateIndexTsv rejects torn and count-mismatched sidecars" {
-    const valid = "one\t1.0\tdesc\t0\t1\tdep\ntwo\t2.0\tdesc\t2\t3\t\n#nanobrew-index-v5\t2\n";
+    const valid = "one\t1.0\tdesc\t0\t1\tdep\ntwo\t2.0\tdesc\t2\t3\t\n#nanobrew-index-v6\t2\n";
     try testing.expect(validateIndexTsv(valid));
     try testing.expect(!validateIndexTsv(valid[0 .. valid.len - 1]));
-    try testing.expect(!validateIndexTsv("one\t1.0\tdesc\t0\t1\t\n#nanobrew-index-v5\t2\n"));
-    try testing.expect(!validateIndexTsv("one\t1.0\n#nanobrew-index-v5\t1\n"));
+    try testing.expect(!validateIndexTsv("one\t1.0\tdesc\t0\t1\t\n#nanobrew-index-v6\t2\n"));
+    try testing.expect(!validateIndexTsv("one\t1.0\n#nanobrew-index-v6\t1\n"));
 }
 
 test "searchIndexTsv - matches name and desc case-insensitively" {

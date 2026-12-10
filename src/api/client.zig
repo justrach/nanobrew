@@ -7,7 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Formula = @import("formula.zig").Formula;
 const BOTTLE_TAG = @import("formula.zig").BOTTLE_TAG;
-const BOTTLE_FALLBACKS = @import("formula.zig").BOTTLE_FALLBACKS;
+const formula_api = @import("formula.zig");
 const Cask = @import("cask.zig").Cask;
 const Artifact = @import("cask.zig").Artifact;
 const PostField = @import("cask.zig").PostField;
@@ -438,9 +438,8 @@ fn formulaMetadataIsNewer(candidate: Formula, current: Formula) bool {
 /// longer has at all — Homebrew removed a `depends_on` edge without a version,
 /// revision, or rebuild bump, so `formulaMetadataIsNewer` alone would keep the
 /// stale pin (webp still pinning libtiff, #359/#362). One-directional on
-/// purpose: on macOS `parseFormulaJson` merges `uses_from_macos` into live
-/// dependencies while the registry pin stores only Homebrew's raw list, so
-/// live legitimately carries extra entries — extras must never read as stale.
+/// purpose: live metadata can include platform-dependent fallback edges
+/// alongside the dependencies stored in the registry snapshot.
 fn upstreamHasRemovedDependency(live: Formula, upstream: Formula) bool {
     outer: for (upstream.dependencies) |pinned_dep| {
         for (live.dependencies) |live_dep| {
@@ -1063,22 +1062,11 @@ fn parseFormulaJson(alloc: std.mem.Allocator, json_data: []const u8) !Formula {
         }
     }
     if (builtin.os.tag == .macos) {
-        if (root.get("uses_from_macos")) |uses_val| {
-            if (uses_val == .array) {
-                for (uses_val.array.items) |dep| {
-                    if (dep != .string) continue;
-                    var present = false;
-                    for (deps.items) |existing| {
-                        if (std.mem.eql(u8, existing, dep.string)) {
-                            present = true;
-                            break;
-                        }
-                    }
-                    if (!present) {
-                        try deps.append(alloc, try allocDupe(alloc, dep.string));
-                    }
-                }
-            }
+        var fallbacks = formula_api.MacosDependencyFallbacks.init(root, formula_api.runningMacosMajor());
+        while (fallbacks.next()) |dep| {
+            for (deps.items) |existing| {
+                if (std.mem.eql(u8, existing, dep)) break;
+            } else try deps.append(alloc, try allocDupe(alloc, dep));
         }
     }
     const dependencies = try deps.toOwnedSlice(alloc);
@@ -1222,14 +1210,8 @@ test "parseFormulaJson preserves structured post-install metadata independently 
 }
 
 fn findBottleTag(files: std.json.ObjectMap) ?std.json.Value {
-    if (@import("formula.zig").bottleTagCompatible(BOTTLE_TAG)) {
-        if (files.get(BOTTLE_TAG)) |v| return v;
-    }
-    for (BOTTLE_FALLBACKS) |tag| {
-        if (!@import("formula.zig").bottleTagCompatible(tag)) continue;
-        if (files.get(tag)) |v| return v;
-    }
-    return null;
+    const tag = formula_api.selectBottleTag(files, formula_api.runningMacosMajor()) orelse return null;
+    return files.get(tag);
 }
 
 const CommandWrapper = @import("cask.zig").CommandWrapper;
@@ -1412,7 +1394,7 @@ test "upstreamHasRemovedDependency detects a pinned dep live no longer has (webp
     try testing.expect(upstreamHasRemovedDependency(live_webp, pinned_webp));
 }
 
-test "upstreamHasRemovedDependency ignores live-only extras from uses_from_macos merging" {
+test "upstreamHasRemovedDependency ignores additional live dependencies" {
     const pinned_git = Formula{
         .name = "git",
         .version = "2.51.0",
@@ -1465,25 +1447,30 @@ test "parseFormulaJson - parses dependencies array" {
     try testing.expectEqualStrings("x265", f.dependencies[2]);
 }
 
-test "parseFormulaJson - includes uses_from_macos on macOS" {
+test "parseFormulaJson - macOS supplies unbounded uses_from_macos dependencies" {
     const json =
-        \\{"name":"python@3.14","desc":"","versions":{"stable":"3.14.3"},"revision":0,
-        \\"dependencies":["mpdecimal"],
-        \\"uses_from_macos":["expat","libffi"],
-        \\"bottle":{"stable":{"rebuild":0,"files":{"all":{"url":"https://ghcr.io/bottle/python","sha256":"cafe"}}}}}
+        \\{"name":"example","versions":{"stable":"1.0"},
+        \\"dependencies":["ncurses"],
+        \\"uses_from_macos":["curl","ncurses",{"bison":"build"}],
+        \\"uses_from_macos_bounds":[{},{},{}],
+        \\"bottle":{"stable":{"files":{"all":{"url":"bottle"}}}}}
     ;
     const f = try parseFormulaJson(testing.allocator, json);
     defer f.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), f.dependencies.len);
+    try testing.expectEqualStrings("ncurses", f.dependencies[0]);
+}
 
-    if (builtin.os.tag == .macos) {
-        try testing.expectEqual(@as(usize, 3), f.dependencies.len);
-        try testing.expectEqualStrings("mpdecimal", f.dependencies[0]);
-        try testing.expectEqualStrings("expat", f.dependencies[1]);
-        try testing.expectEqualStrings("libffi", f.dependencies[2]);
-    } else {
-        try testing.expectEqual(@as(usize, 1), f.dependencies.len);
-        try testing.expectEqualStrings("mpdecimal", f.dependencies[0]);
-    }
+test "parseFormulaJson - keeps explicit curl dependencies" {
+    const json =
+        \\{"name":"example","versions":{"stable":"1.0"},
+        \\"dependencies":["curl"],"uses_from_macos":["curl"],
+        \\"bottle":{"stable":{"files":{"all":{"url":"bottle"}}}}}
+    ;
+    const f = try parseFormulaJson(testing.allocator, json);
+    defer f.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), f.dependencies.len);
+    try testing.expectEqualStrings("curl", f.dependencies[0]);
 }
 
 test "parseFormulaJson - missing name returns error" {
